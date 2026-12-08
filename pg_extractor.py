@@ -63,11 +63,11 @@ class PGExtractor:
         p_types += "TABLE\sDATA|TABLE|TRIGGER|TYPE|VIEW|MATERIALIZED\sVIEW\sDATA|MATERIALIZED\sVIEW|"
         p_types += "SERVER|USER\sMAPPING|PROCEDURE"
         p_main_object_type = re.compile(p_objid + r'\s(?P<type>' + p_types + ')')
-        p_object_mapping = re.compile(r'(?P<objid>' + p_objid + ')\s'
-                r'(?P<objtype>' + p_types + ')\s'
+        p_object_mapping = re.compile(r'(?P<objid>' + p_objid + r')\s'
+                r'(?P<objtype>' + p_types + r')\s'
                 r'(?P<objschema>\S+)\s'
-                r'(?P<objname>\S+)\s'
-                r'(?P<objowner>\S+)')
+                r'(?P<objname>.+)\s'
+                r'(?P<objowner>\S+)\s*$')
         p_extension_mapping = re.compile(r'(?P<objid>' + p_objid + ')\s'
                 r'(?P<objtype>' + p_types + ')\s'
                 r'(?P<objschema>\S+)\s'
@@ -77,12 +77,12 @@ class PGExtractor:
                 r'(?P<objschema>\S+)\s'
                 r'(?P<objname>.*\))\s'
                 r'(?P<objowner>\S+)')
-        p_comment_mapping = re.compile(r'(?P<objid>' + p_objid + ')\s'
+        p_comment_mapping = re.compile(r'(?P<objid>' + p_objid + r')\s'
                 r'(?P<objtype>\S+)\s'
                 r'(?P<objschema>\S+)\s'
                 r'(?P<objsubtype>\S+)\s'
-                r'(?P<objname>\S+)\s'
-                r'(?P<objowner>\S+)')
+                r'(?P<objname>.+)\s'
+                r'(?P<objowner>\S+)\s*$')
         p_comment_extension_mapping = re.compile(r'(?P<objid>' + p_objid + ')\s'
                 r'(?P<objtype>COMMENT)\s'
                 r'(?P<objschema>\S+)\s'
@@ -148,8 +148,12 @@ class PGExtractor:
             if obj_type != None:
                 if ( re.match(p_objid + r'\s(FUNCTION|AGGREGATE|PROCEDURE)', o)
                     # Matches function/agg or the ACL for them
-                        or (obj_type.group('type').strip() == "ACL" and re.search(r'\(.*\)', o)) ):
+                        or (obj_type.group('type').strip() == "ACL"
+                            and re.match(p_objid + r'\sACL\s\S+\s(FUNCTION|AGGREGATE|PROCEDURE)\s', o)) ):
                     obj_mapping = p_function_mapping.match(o)
+                    if obj_mapping is None:
+                      print("UNPARSED LINE:", repr(o))
+                      continue
                     objname = obj_mapping.group('objname')
                     basename = objname[:objname.find("(")]
                     object_dict = dict([('objid', obj_mapping.group('objid'))
