@@ -63,11 +63,11 @@ class PGExtractor:
         p_types += "TABLE\sDATA|TABLE|TRIGGER|TYPE|VIEW|MATERIALIZED\sVIEW\sDATA|MATERIALIZED\sVIEW|"
         p_types += "SERVER|USER\sMAPPING|PROCEDURE"
         p_main_object_type = re.compile(p_objid + r'\s(?P<type>' + p_types + ')')
-        p_object_mapping = re.compile(r'(?P<objid>' + p_objid + ')\s'
-                r'(?P<objtype>' + p_types + ')\s'
+        p_object_mapping = re.compile(r'(?P<objid>' + p_objid + r')\s'
+                r'(?P<objtype>' + p_types + r')\s'
                 r'(?P<objschema>\S+)\s'
-                r'(?P<objname>\S+)\s'
-                r'(?P<objowner>\S+)')
+                r'(?P<objname>.+)\s'
+                r'(?P<objowner>\S+)\s*$')
         p_extension_mapping = re.compile(r'(?P<objid>' + p_objid + ')\s'
                 r'(?P<objtype>' + p_types + ')\s'
                 r'(?P<objschema>\S+)\s'
@@ -77,12 +77,12 @@ class PGExtractor:
                 r'(?P<objschema>\S+)\s'
                 r'(?P<objname>.*\))\s'
                 r'(?P<objowner>\S+)')
-        p_comment_mapping = re.compile(r'(?P<objid>' + p_objid + ')\s'
+        p_comment_mapping = re.compile(r'(?P<objid>' + p_objid + r')\s'
                 r'(?P<objtype>\S+)\s'
                 r'(?P<objschema>\S+)\s'
                 r'(?P<objsubtype>\S+)\s'
-                r'(?P<objname>\S+)\s'
-                r'(?P<objowner>\S+)')
+                r'(?P<objname>.+)\s'
+                r'(?P<objowner>\S+)\s*$')
         p_comment_extension_mapping = re.compile(r'(?P<objid>' + p_objid + ')\s'
                 r'(?P<objtype>COMMENT)\s'
                 r'(?P<objschema>\S+)\s'
@@ -148,8 +148,12 @@ class PGExtractor:
             if obj_type != None:
                 if ( re.match(p_objid + r'\s(FUNCTION|AGGREGATE|PROCEDURE)', o)
                     # Matches function/agg or the ACL for them
-                        or (obj_type.group('type').strip() == "ACL" and re.search(r'\(.*\)', o)) ):
+                        or (obj_type.group('type').strip() == "ACL"
+                            and re.match(p_objid + r'\sACL\s\S+\s(FUNCTION|AGGREGATE|PROCEDURE)\s', o)) ):
                     obj_mapping = p_function_mapping.match(o)
+                    if obj_mapping is None:
+                      print("UNPARSED LINE:", repr(o))
+                      continue
                     objname = obj_mapping.group('objname')
                     basename = objname[:objname.find("(")]
                     object_dict = dict([('objid', obj_mapping.group('objid'))
@@ -764,6 +768,7 @@ class PGExtractor:
         except subprocess.CalledProcessError as e:
             print("Error in pg_dumpall command while extracting roles: " + str(e.output, encoding='utf-8').rstrip() + "\nSubprocess command called: " + str(e.cmd))
             sys.exit(2)
+        self._strip_noise(output_file)
         return output_file
     # end extract_roles()
 
@@ -795,10 +800,10 @@ class PGExtractor:
                     full_file_name = os.path.join(root, name)
                     if self.args and self.args.debug:
                         self._debug_print(full_file_name)
-                    for line in fileinput.input(full_file_name, inplace=True, mode='rb'):
-                        sys.stdout.buffer.write(
-                            re.sub(r'^CREATE FUNCTION\b', "CREATE OR REPLACE FUNCTION", line.decode()).encode()
-                        )
+                    self._rewrite_file(full_file_name, [
+                        (re.compile(r'^CREATE FUNCTION\b'), "CREATE OR REPLACE FUNCTION"),
+                        (re.compile(r'^CREATE PROCEDURE\b'), "CREATE OR REPLACE PROCEDURE"),
+                    ])
         if os.path.exists(target_dir_views):
             for root, dirs, files in os.walk(target_dir_views):
                 files = [f for f in files if not f[0] == '.'] # ignore hidden files
@@ -807,11 +812,10 @@ class PGExtractor:
                     full_file_name = os.path.join(root, name)
                     if self.args and self.args.debug:
                         self._debug_print(full_file_name)
-                    for line in fileinput.input(full_file_name, inplace=True, mode='rb'):
-                        # As of V9.4beta2 MATERIALIZED VIEWS cannot use the "CREATE OR REPLACE" syntax
-                        sys.stdout.buffer.write(
-                            re.sub(r'^CREATE VIEW\b', "CREATE OR REPLACE VIEW", line.decode()).encode()
-                        )
+                    # MATERIALIZED VIEWs cannot use CREATE OR REPLACE, so only plain views match
+                    self._rewrite_file(full_file_name, [
+                        (re.compile(r'^CREATE VIEW\b'), "CREATE OR REPLACE VIEW"),
+                    ])
     # end or_replace()
 
 
@@ -1338,6 +1342,7 @@ class PGExtractor:
         except subprocess.CalledProcessError as e:
             print("Error in pg_dump command while creating extract file: " + str(e.output, encoding='utf-8').rstrip() + "\nSubprocess command called: " + str(e.cmd))
             sys.exit(2)
+        self._strip_noise(output_file)
         if self.args.wait > 0:
             time.sleep(self.args.wait)
     # end _run_pg_dump()
@@ -1371,6 +1376,7 @@ class PGExtractor:
         except subprocess.CalledProcessError as e:
             print("Error in pg_restore command while creating extract file: " + str(e.output, encoding='utf-8').rstrip() + "\nSubprocess command called: " + str(e.cmd))
             sys.exit(2)
+        self._strip_noise(output_file)
         if self.args.wait > 0:
             time.sleep(self.args.wait)
     # end _run_pg_restore()
@@ -1468,6 +1474,39 @@ class PGExtractor:
                     j.exitcode,
                 ))
     # end _wait_jobs()
+
+
+    def _strip_noise(self, output_file):
+        """
+        Remove lines that change on every run so the files diff cleanly in git:
+        the random \\restrict/\\unrestrict keys and the pg_dump client version comment.
+        """
+        if self.args and self.args.Fc:
+            return  # custom-format output is binary
+        noise = re.compile(r'^(\\(un)?restrict\s|-- Dumped by pg_dump version )')
+        with open(output_file, 'r', encoding='utf-8', errors='surrogateescape', newline='') as fh:
+            lines = fh.readlines()
+        with open(output_file, 'w', encoding='utf-8', errors='surrogateescape', newline='') as fh:
+            fh.writelines(l for l in lines if not noise.match(l))
+    # end _strip_noise()
+
+
+    def _rewrite_file(self, path, substitutions):
+        """
+        Apply (compiled_regex, replacement) pairs to each line of a file, in place.
+        Done with plain open/write because fileinput's inplace mode changed behaviour
+        between Python versions.
+        """
+        with open(path, 'r', encoding='utf-8', errors='surrogateescape', newline='') as fh:
+            lines = fh.readlines()
+        out = []
+        for line in lines:
+            for pattern, repl in substitutions:
+                line = pattern.sub(repl, line)
+            out.append(line)
+        with open(path, 'w', encoding='utf-8', errors='surrogateescape', newline='') as fh:
+            fh.writelines(out)
+    # end _rewrite_file()
 
 
 # end PGExtractor class
