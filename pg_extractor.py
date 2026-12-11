@@ -839,13 +839,17 @@ class PGExtractor:
         * role_file: full path to the dump file
         """
         if os.path.isfile(role_file):
-            for line in fileinput.input(role_file, inplace=True, mode='rb'):
-                if re.match(r'ALTER ROLE', line.decode()):
-                    sys.stdout.buffer.write(
-                        re.sub(r'(.*)\sPASSWORD\s.*(;)$', r'\1\2', line.decode()).encode()
-                    )
-                else:
-                    sys.stdout.buffer.write(line)
+            self._rewrite_file(
+                role_file,
+                [
+                    (
+                        re.compile(
+                            r"^(ALTER ROLE .*?)\sPASSWORD\s.*(;)$", re.MULTILINE
+                        ),
+                        r"\1\2",
+                    ),
+                ],
+            )
         else:
             print("Given role file does not exist: " + role_file)
     # end remove_passwords()
